@@ -221,3 +221,42 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ==========================
+# Project-specific settings
+# ==========================
+
+# Dataset
+/data/raw/*
+/data/processed/*
+/data/streaming/*
+
+!/data/raw/.gitkeep
+!/data/processed/.gitkeep
+!/data/streaming/.gitkeep
+
+# Trained models
+/models/*
+!/models/.gitkeep
+
+# Prediction outputs
+/outputs/predictions/*
+!/outputs/predictions/.gitkeep
+
+# Apache Spark
+spark-warehouse/
+metastore_db/
+derby.log
+spark-events/
+checkpoints/
+*.crc
+
+# Jupyter Notebook
+.ipynb_checkpoints/
+
+# IDE settings
+.vscode/
+.idea/
+
+# Environment variables
+.env
