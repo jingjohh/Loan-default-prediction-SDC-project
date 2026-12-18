@@ -12,7 +12,6 @@ cd Loan-default-prediction-SDC-project
 ```
 
 ## 2. Tạo môi trường riêng trên mỗi máy
-Khuyến khích tạo virtual environment nhằm tránh việc xung đột các dependencies
 
 **Linux / macOS**
 
@@ -40,3 +39,38 @@ python -c "from pyspark.sql import SparkSession; s = SparkSession.builder.master
 ```
 
 Nếu thấy `3.5.7 1000000`, Spark đã chạy thành công trên máy bạn.
+
+## 4. Git workflow
+
+Mỗi task dùng một branch riêng. Không push trực tiếp lên `main`.
+
+| Task | Branch |
+| --- | --- |
+| 1. Data preprocessing | `feature/data-preprocessing` |
+| 2. Feature engineering | `feature/feature-engineering` |
+| 3. Model development | `feature/model-development` |
+| 4. Model evaluation | `feature/model-evaluation` |
+| 5. Streaming pipeline | `feature/streaming-pipeline` |
+| 6. Performance optimization | `feature/performance-optimization` |
+| 7. Documentation & deployment | `docs/deployment` |
+
+**Bắt đầu task** (ví dụ Task 1)
+
+```bash
+git switch main
+git pull --ff-only origin main
+git switch -c feature/data-preprocessing
+```
+
+**Sau khi code và kiểm thử**, thay đường dẫn và nội dung commit bên dưới cho phù hợp. Không commit dataset, model, thông tin đăng nhập hoặc môi trường ảo.
+
+```bash
+git add src/preprocessing.py
+git diff --cached --stat
+git commit -m "feat: implement loan data preprocessing"
+git push -u origin HEAD
+```
+
+Đặt commit theo mẫu `<type>: <mô tả ngắn>`. Chọn `feat`, `fix`, `docs`, `perf`, `test`, `refactor` hoặc `chore`.
+
+**Mở Pull Request vào `main`** và ghi cách kiểm thử. Nếu cần sửa, commit và push tiếp trên cùng branch để được duyệt lại. Khi có ít nhất một thành viên khác approve và mọi trao đổi đã được giải quyết, chọn **Squash and merge** rồi xóa branch trên GitHub.
