@@ -1,0 +1,4 @@
+# Kaggle notebook runtime settings.
+master: "local[*]"
+driver_memory: "12g"
+shuffle_partitions: 16

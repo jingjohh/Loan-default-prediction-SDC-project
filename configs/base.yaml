@@ -1,0 +1,77 @@
+# Loan default prediction - shared pipeline configuration
+seed: 42
+
+paths:
+  raw_csv: data/raw/Loan_default.csv
+  processed_dir: data/processed
+  outputs_dir: outputs
+  figures_dir: outputs/figures
+  tables_dir: outputs/tables
+  metrics_dir: outputs/metrics
+  models_dir: models
+
+data:
+  id_col: LoanID
+  label_col: Default
+  categorical_cols:
+    - Education
+    - EmploymentType
+    - MaritalStatus
+    - HasMortgage
+    - HasDependents
+    - LoanPurpose
+    - HasCoSigner
+  numeric_cols:
+    - Age
+    - Income
+    - LoanAmount
+    - CreditScore
+    - MonthsEmployed
+    - NumCreditLines
+    - InterestRate
+    - LoanTerm
+    - DTIRatio
+
+input:
+  mode: raw                      # raw | artifact (Task-2 feature engineering output)
+  artifact_path: data/processed/task2_features.parquet
+  vector_col: null               # set when the artifact ships a pre-assembled VectorUDT
+
+cleaning:
+  missing_low_threshold: 0.05    # below: plain imputation
+  missing_high_threshold: 0.40   # above: fail, never silently impute
+  iqr_k_soft: 1.5
+  iqr_k_extreme: 3.0
+  zscore_threshold: 5.0
+  winsorize_lower_q: 0.01
+  winsorize_upper_q: 0.99
+
+split:
+  train: 0.70
+  validation: 0.15
+  test: 0.15
+
+eda:
+  max_pairplot_features: 6
+  top_k_features: 6
+  bootstrap_iters: 1000
+  rf_estimators: 100
+  pairplot_sample: 5000
+  pca_sample: 20000
+  kde_sample: 20000
+
+features:
+  derived: true
+
+modeling:
+  cv_folds: 5
+  cv_parallelism: 1
+  positive_weight_multipliers: [1.0, 2.0, 4.0]
+  top_k_models: 2
+  recall_floor: 0.60
+  cost_fn: 5.0
+  cost_fp: 1.0
+  bootstrap_iters: 1000
+  calibration_bins: 10
+  permutation_sample: 20000
+  permutation_repeats: 3

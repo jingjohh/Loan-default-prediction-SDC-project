@@ -1,0 +1,18 @@
+# Extra dependencies for the modeling workstream (scope 3 & 4).
+# Spark itself stays pinned in requirements.txt (pyspark==3.5.7).
+# Versions below are the resolved versions validated in the Python 3.11 venv.
+pandas==3.1.2
+numpy==2.4.6
+pyarrow==26.0.1
+duckdb==2.0.1
+matplotlib==3.11.2
+seaborn==0.13.2
+scikit-learn==1.9.1
+jupyterlab==4.7.0
+nbformat==5.11.1
+kaggle==2.2.5
+python-dotenv==1.2.4
+pyyaml==6.0.5
+pytest==9.2.0
+# Optional: only needed for the TorchScript export / parity checks.
+torch==2.16.0
