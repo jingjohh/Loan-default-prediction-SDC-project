@@ -29,12 +29,12 @@ py -3.11 -m venv "$HOME\.venvs\sdc-loan"
 
 Khi mở terminal mới, chỉ cần chạy lại dòng kích hoạt thứ hai và kiểm tra `JAVA_HOME` nếu đã đặt tạm thời.
 
-## 3. Cài và kiểm tra PySpark
+## 3. Cài dependencies và kiểm tra PySpark
 
 Chạy trong terminal đã kích hoạt môi trường.
 
 ```bash
-python -m pip install pyspark==3.5.7
+python -m pip install -r requirements.txt
 python -c "from pyspark.sql import SparkSession; s = SparkSession.builder.master('local[4]').getOrCreate(); print(s.version, s.range(1000000).count()); s.stop()"
 ```
 
