@@ -31,7 +31,7 @@ from pyspark.sql import functions as F
 
 from . import evaluation
 from .config import AppConfig, ensure_output_dirs
-from .features import FeatureInputs, load_feature_inputs
+from .feature_adapter import FeatureInputs, build_team_stages, load_feature_inputs
 from .models import build_param_grid, build_pipeline, model_zoo, set_classifier_params
 from .splitting import load_splits
 
@@ -131,7 +131,11 @@ def run_cv(
 
 
 def run_model_comparison(
-    cfg: AppConfig, inputs: FeatureInputs, train_df: DataFrame, log=print
+    cfg: AppConfig,
+    inputs: FeatureInputs,
+    train_df: DataFrame,
+    external_stages: list | None = None,
+    log=print,
 ) -> dict[str, Any]:
     """Compare the zoo with CV, tune the top-k models, write the champion file."""
     zoo = model_zoo(cfg.seed)
@@ -148,6 +152,7 @@ def run_model_comparison(
             cfg.data.label_col,
             weight_col="class_weight",
             vector_col=inputs.vector_col,
+            external_stages=external_stages,
         )
         grid = build_param_grid(pipeline, spec.base_grid)
         log(f"[cv] {key} ({spec.display_name}) base: {len(grid)} configs x {cfg.modeling.cv_folds} folds")
@@ -171,6 +176,7 @@ def run_model_comparison(
             cfg.data.label_col,
             weight_col="class_weight",
             vector_col=inputs.vector_col,
+            external_stages=external_stages,
         )
         grid = build_param_grid(pipeline, spec.extended_grid)
         log(f"[cv] {key} extended: {len(grid)} configs x {cfg.modeling.cv_folds} folds")
@@ -215,6 +221,7 @@ def select_weight_multiplier(
     champion: dict[str, Any],
     train_df: DataFrame,
     validation_df: DataFrame,
+    external_stages: list | None = None,
     log=print,
 ) -> dict[str, Any]:
     """Sweep the positive-class weight multiplier on the validation split."""
@@ -229,6 +236,7 @@ def select_weight_multiplier(
             cfg.data.label_col,
             weight_col="class_weight",
             vector_col=inputs.vector_col,
+            external_stages=external_stages,
         )
         set_classifier_params(pipeline, champion["params"])
         model = pipeline.fit(weighted)
@@ -281,6 +289,7 @@ def fit_final_model(
     multiplier: float,
     train_df: DataFrame,
     validation_df: DataFrame,
+    external_stages: list | None = None,
 ) -> tuple[PipelineModel, dict[str, Any]]:
     spec = model_zoo(cfg.seed)[champion["model"]]
     pipeline = build_pipeline(
@@ -290,6 +299,7 @@ def fit_final_model(
         cfg.data.label_col,
         weight_col="class_weight",
         vector_col=inputs.vector_col,
+        external_stages=external_stages,
     )
     set_classifier_params(pipeline, champion["params"])
     combined = train_df.unionByName(validation_df)
@@ -515,11 +525,10 @@ def _feature_inputs_for_modeling(cfg: AppConfig, spark, splits: dict[str, DataFr
                 label_col=cfg.data.label_col,
                 numeric_cols=tuple(feature_meta["numeric_cols"]),
                 categorical_cols=tuple(feature_meta["categorical_cols"]),
-                mode=feature_meta["mode"],
+                source=feature_meta["source"],
                 vector_col=feature_meta.get("vector_col"),
-                metadata=dict(feature_meta.get("metadata", {})),
             )
-    return load_feature_inputs(spark, cfg)
+    return load_feature_inputs(spark, cfg, df=splits["train"])
 
 
 def run_modeling(cfg: AppConfig, spark, reuse_cv: bool = False, log=print) -> dict[str, Any]:
@@ -529,22 +538,42 @@ def run_modeling(cfg: AppConfig, spark, reuse_cv: bool = False, log=print) -> di
     inputs = _feature_inputs_for_modeling(cfg, spark, splits)
     train_df = splits["train"].cache()
 
+    external_stages = None
+    team_metadata: dict[str, object] = {}
+    if inputs.source == "team_pipeline":
+        external_stages, team_metadata = build_team_stages(cfg, train_df)
+        (cfg.paths.metrics_dir / "team_feature_metadata.json").write_text(
+            json.dumps(team_metadata, indent=2, default=str), encoding="utf-8"
+        )
+        log(
+            f"[features] merged Task-2 pipeline: {len(external_stages)} stages, "
+            f"low-income threshold={team_metadata['low_income_threshold']:.2f}"
+        )
+
     weighted_train, _ = add_class_weight(train_df, cfg.data.label_col, 1.0)
     champion_path = cfg.paths.metrics_dir / "champion.json"
     if reuse_cv and champion_path.exists():
         champion = json.loads(champion_path.read_text(encoding="utf-8"))
         log(f"[cv] reusing champion from {champion_path}: {champion['model']}")
     else:
-        champion = run_model_comparison(cfg, inputs, weighted_train, log=log)
+        champion = run_model_comparison(
+            cfg, inputs, weighted_train, external_stages=external_stages, log=log
+        )
 
     best_weight = select_weight_multiplier(
-        cfg, inputs, champion, train_df, splits["validation"], log=log
+        cfg, inputs, champion, train_df, splits["validation"], external_stages=external_stages, log=log
     )
     threshold_info, _, platt = tune_threshold(cfg, best_weight["model"], splits["validation"])
     log(f"[threshold] primary={threshold_info['primary_threshold']:.4f} ({threshold_info['primary_policy']})")
 
     final_model, metadata = fit_final_model(
-        cfg, inputs, champion, best_weight["multiplier"], train_df, splits["validation"]
+        cfg,
+        inputs,
+        champion,
+        best_weight["multiplier"],
+        train_df,
+        splits["validation"],
+        external_stages=external_stages,
     )
     payload = evaluate_holdout(cfg, inputs, final_model, splits["test"], threshold_info, platt)
     train_df.unpersist()
@@ -556,6 +585,8 @@ def run_modeling(cfg: AppConfig, spark, reuse_cv: bool = False, log=print) -> di
         "weight_multiplier": best_weight["multiplier"],
         "validation_pr_auc_at_multiplier": best_weight["val_pr_auc"],
         "threshold": threshold_info["primary_threshold"],
+        "feature_source": inputs.source,
+        "team_features": team_metadata,
         "test_pr_auc": payload["metrics"]["pr_auc"],
         "test_roc_auc": payload["metrics"]["roc_auc"],
         "test_f1": payload["metrics"]["f1"],

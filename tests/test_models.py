@@ -71,3 +71,16 @@ def test_set_classifier_params(zoo):
     classifier = pipeline.getStages()[-1]
     assert classifier.getMaxIter() == 7
     assert classifier.getMaxDepth() == 2
+
+
+def test_external_stages_replace_preprocessing(zoo):
+    from pyspark.ml.feature import SQLTransformer
+
+    external = [SQLTransformer(statement="SELECT *, Age AS features FROM __THIS__")]
+    pipeline = build_pipeline(
+        zoo["gbt"], NUMERIC, CATEGORICAL, "Default", weight_col="class_weight", external_stages=external
+    )
+    stages = pipeline.getStages()
+    assert len(stages) == 2
+    assert isinstance(stages[0], SQLTransformer)
+    assert stages[-1].getFeaturesCol() == "features"

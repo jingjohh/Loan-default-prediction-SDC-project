@@ -38,7 +38,7 @@ from sklearn.feature_selection import mutual_info_classif
 from sklearn.preprocessing import StandardScaler
 
 from .config import AppConfig, ensure_output_dirs
-from .preprocessing import load_processed, load_raw
+from .cleaning import load_processed, load_raw
 
 sns.set_theme(style="whitegrid", context="notebook")
 CLASS_PALETTE = {0: "#4C72B0", 1: "#C44E52"}

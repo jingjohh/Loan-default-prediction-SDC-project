@@ -19,7 +19,7 @@ import json
 
 from .config import load_config
 from .eda import run_eda, run_profile
-from .preprocessing import clean
+from .cleaning import clean
 
 _COMMANDS = {
     "clean": "normalize/validate/deduplicate/impute and write Parquet",

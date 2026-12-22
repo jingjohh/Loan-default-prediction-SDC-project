@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 from src.config import load_config
-from src.preprocessing import (
+from src.cleaning import (
     MissingDataError,
     canonical_vocabulary,
     clean,

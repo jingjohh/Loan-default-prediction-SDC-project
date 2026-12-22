@@ -100,14 +100,24 @@ def build_pipeline(
     label_col: str,
     weight_col: str | None = None,
     vector_col: str | None = None,
+    external_stages: list | None = None,
 ) -> Pipeline:
-    """Full pipeline for one model: preprocessing stages + configured classifier."""
+    """Full pipeline for one model.
+
+    ``external_stages`` lets the merged Task-2 feature/preprocessing stages run
+    inside the fitted pipeline (their last stage outputs ``features``).
+    """
     classifier = spec.factory()
     classifier.setLabelCol(label_col)
     classifier.setFeaturesCol(vector_col or "features")
     if weight_col:
         classifier.setWeightCol(weight_col)
-    stages = [] if vector_col else build_preprocessing(numeric_cols, categorical_cols, spec.needs_scaling)
+    if external_stages is not None:
+        stages = list(external_stages)
+    elif vector_col:
+        stages = []
+    else:
+        stages = build_preprocessing(numeric_cols, categorical_cols, spec.needs_scaling)
     return Pipeline(stages=stages + [classifier])
 
 

@@ -39,7 +39,7 @@ class DataConfig:
 
 @dataclass(frozen=True)
 class InputConfig:
-    mode: str  # raw | artifact
+    feature_source: str  # team_pipeline | raw | artifact
     artifact_path: Path
     vector_col: str | None
 
@@ -75,7 +75,7 @@ class EdaConfig:
 
 @dataclass(frozen=True)
 class FeaturesConfig:
-    derived: bool
+    low_income_quantile: float
 
 
 @dataclass(frozen=True)
@@ -154,12 +154,14 @@ def load_config(path: str | Path = "configs/base.yaml") -> AppConfig:
     if not artifact_path.is_absolute():
         artifact_path = root / artifact_path
     input_cfg = InputConfig(
-        mode=str(input_raw["mode"]),
+        feature_source=str(input_raw["feature_source"]),
         artifact_path=artifact_path,
         vector_col=input_raw.get("vector_col"),
     )
-    if input_cfg.mode not in ("raw", "artifact"):
-        raise ValueError(f"input.mode must be 'raw' or 'artifact', got {input_cfg.mode!r}")
+    if input_cfg.feature_source not in ("team_pipeline", "raw", "artifact"):
+        raise ValueError(
+            f"input.feature_source must be 'team_pipeline', 'raw' or 'artifact', got {input_cfg.feature_source!r}"
+        )
 
     return AppConfig(
         seed=int(raw["seed"]),

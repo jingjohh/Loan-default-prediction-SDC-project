@@ -87,28 +87,33 @@ def stratified_split(
 
 
 def split_and_save(cfg: AppConfig, spark) -> dict[str, object]:
-    """Split the prepared feature dataset and persist train/validation/test Parquet.
+    """Split the cleaned raw dataset and persist train/validation/test Parquet.
 
-    Splitting happens *after* feature preparation so every split carries the
-    same columns (derived features for raw input, or the Task-2 artifact
-    schema, including an optional pre-assembled vector column).
+    The splits carry the raw cleaned columns only: feature engineering now lives
+    inside the ML pipeline (the merged Task-2 stages or our own preprocessing),
+    so it is fitted per fold instead of being materialized here.
     """
-    from .features import load_feature_inputs
+    source = cfg.paths.processed_dir / "loan_clean.parquet"
+    if cfg.input.feature_source == "artifact":
+        from .feature_adapter import load_feature_inputs
 
-    inputs = load_feature_inputs(spark, cfg)
+        df = load_feature_inputs(spark, cfg).df
+    else:
+        if not source.exists():
+            raise FileNotFoundError(f"{source} not found; run the cleaning stage first")
+        df = spark.read.parquet(str(source))
     result = stratified_split(
-        inputs.df,
+        df,
         label_col=cfg.data.label_col,
         fractions={"train": cfg.split.train, "validation": cfg.split.validation, "test": cfg.split.test},
         seed=cfg.seed,
         key_col=cfg.data.id_col,
     )
     result.summary["features"] = {
-        "mode": inputs.mode,
-        "numeric_cols": list(inputs.numeric_cols),
-        "categorical_cols": list(inputs.categorical_cols),
-        "vector_col": inputs.vector_col,
-        "metadata": inputs.metadata,
+        "source": cfg.input.feature_source,
+        "numeric_cols": list(cfg.data.numeric_cols),
+        "categorical_cols": list(cfg.data.categorical_cols),
+        "vector_col": cfg.input.vector_col if cfg.input.feature_source == "artifact" else None,
     }
 
     split_dir = cfg.paths.processed_dir / "splits"

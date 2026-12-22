@@ -18,7 +18,7 @@ def test_load_config_values(cfg):
     assert len(cfg.data.numeric_cols) == 9
     assert len(cfg.data.categorical_cols) == 7
     assert abs(cfg.split.train + cfg.split.validation + cfg.split.test - 1.0) < 1e-9
-    assert cfg.input.mode in ("raw", "artifact")
+    assert cfg.input.feature_source in ("team_pipeline", "raw", "artifact")
     assert cfg.modeling.cv_folds >= 3
     assert cfg.paths.raw_csv.is_absolute()
 
@@ -40,11 +40,11 @@ def test_invalid_split_sum_rejected(tmp_path):
 
 def test_invalid_input_mode_rejected(tmp_path):
     config = yaml.safe_load(Path("configs/base.yaml").read_text(encoding="utf-8"))
-    config["input"]["mode"] = "magic"
+    config["input"]["feature_source"] = "magic"
     path = tmp_path / "configs" / "base.yaml"
     path.parent.mkdir()
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    with pytest.raises(ValueError, match="input.mode"):
+    with pytest.raises(ValueError, match="input.feature_source"):
         load_config(path)
 
 

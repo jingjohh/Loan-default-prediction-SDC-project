@@ -33,7 +33,7 @@ data:
     - DTIRatio
 
 input:
-  mode: raw                      # raw | artifact (Task-2 feature engineering output)
+  feature_source: team_pipeline  # team_pipeline | raw | artifact (external Parquet)
   artifact_path: data/processed/task2_features.parquet
   vector_col: null               # set when the artifact ships a pre-assembled VectorUDT
 
@@ -61,7 +61,7 @@ eda:
   kde_sample: 20000
 
 features:
-  derived: true
+  low_income_quantile: 0.2
 
 modeling:
   cv_folds: 5

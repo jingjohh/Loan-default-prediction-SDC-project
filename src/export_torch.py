@@ -27,7 +27,14 @@ from pyspark.ml.classification import (
     GBTClassificationModel,
     RandomForestClassificationModel,
 )
-from pyspark.ml.feature import OneHotEncoderModel, StandardScalerModel, StringIndexerModel, VectorAssembler
+from pyspark.ml.feature import (
+    ImputerModel,
+    OneHotEncoderModel,
+    SQLTransformer,
+    StandardScalerModel,
+    StringIndexerModel,
+    VectorAssembler,
+)
 from pyspark.ml.functions import vector_to_array
 from pyspark.sql import functions as F
 
@@ -63,6 +70,16 @@ class LoanDefaultScorer(torch.nn.Module):
     apply_platt: bool
     platt_scale: float
     platt_bias: float
+    apply_team_features: bool
+    apply_imputation: bool
+    team_threshold: float
+    col_age: int
+    col_income: int
+    col_loan: int
+    col_months: int
+    col_rate: int
+    col_term: int
+    col_dti: int
 
     def __init__(
         self,
@@ -90,6 +107,17 @@ class LoanDefaultScorer(torch.nn.Module):
         apply_platt: bool = False,
         platt_scale: float = 1.0,
         platt_bias: float = 0.0,
+        apply_team_features: bool = False,
+        team_threshold: float = 0.0,
+        impute_medians: torch.Tensor | None = None,
+        apply_imputation: bool = False,
+        col_age: int = 0,
+        col_income: int = 1,
+        col_loan: int = 2,
+        col_months: int = 4,
+        col_rate: int = 6,
+        col_term: int = 7,
+        col_dti: int = 8,
     ) -> None:
         super().__init__()
         self.n_cat = len(ohe_offsets)
@@ -107,10 +135,23 @@ class LoanDefaultScorer(torch.nn.Module):
         self.apply_platt = apply_platt
         self.platt_scale = platt_scale
         self.platt_bias = platt_bias
+        self.apply_team_features = apply_team_features
+        self.apply_imputation = apply_imputation
+        self.team_threshold = team_threshold
+        self.col_age = col_age
+        self.col_income = col_income
+        self.col_loan = col_loan
+        self.col_months = col_months
+        self.col_rate = col_rate
+        self.col_term = col_term
+        self.col_dti = col_dti
 
         self.register_buffer("ohe_matrix", ohe_matrix)
         self.register_buffer("numeric_mean", numeric_mean)
         self.register_buffer("numeric_std", numeric_std)
+        self.register_buffer(
+            "impute_medians", impute_medians if impute_medians is not None else torch.zeros(1, dtype=torch.float64)
+        )
         self.register_buffer("linear_weights", linear_weights)
         self.register_buffer("tree_feature", tree_feature)
         self.register_buffer("tree_threshold", tree_threshold)
@@ -121,6 +162,62 @@ class LoanDefaultScorer(torch.nn.Module):
         self.linear_intercept = float(linear_intercept)
 
     def forward(self, numeric: torch.Tensor, categorical: torch.Tensor) -> torch.Tensor:
+        if self.apply_team_features:
+            # Merged Task-2 SQLTransformer features, in ENGINEERED_COLS order.
+            income = numeric[:, self.col_income]
+            loan = numeric[:, self.col_loan]
+            months = numeric[:, self.col_months]
+            age = numeric[:, self.col_age]
+            rate = numeric[:, self.col_rate]
+            term = numeric[:, self.col_term]
+            dti = numeric[:, self.col_dti]
+
+            nan_like = torch.full_like(income, float("nan"))
+            income_ok = income > 0
+            safe_income = torch.where(income_ok, income, torch.ones_like(income))
+            loan_to_income = torch.where(income_ok, loan / safe_income, nan_like)
+
+            monthly_rate = rate / 1200.0
+            rate_ok = monthly_rate > 0
+            safe_rate = torch.where(rate_ok, monthly_rate, torch.ones_like(monthly_rate))
+            term_ok = term > 0
+            safe_term = torch.where(term_ok, term, torch.ones_like(term))
+            amortized = loan * safe_rate / (1.0 - torch.pow(1.0 + safe_rate, -safe_term))
+            payment = torch.where(rate_ok, amortized, loan / safe_term)
+            payment = torch.where(term_ok, payment, nan_like)
+            monthly_payment_ratio = torch.where(
+                income_ok & term_ok, payment / (safe_income / 12.0), nan_like
+            )
+
+            low_income = torch.where(
+                income < self.team_threshold, torch.ones_like(income), torch.zeros_like(income)
+            )
+            # Spark SQL: NULL -> NULL; in torch a missing Income arrives as NaN.
+            low_income_flag = torch.where(torch.isnan(income), nan_like, low_income)
+
+            age_ok = age > 0
+            safe_age = torch.where(age_ok, age, torch.ones_like(age))
+            employment_ratio = torch.where(age_ok, months / (safe_age * 12.0), nan_like)
+
+            estimated_annual_debt_payment = dti * income
+
+            engineered = torch.stack(
+                [
+                    loan_to_income,
+                    monthly_payment_ratio,
+                    low_income_flag,
+                    employment_ratio,
+                    estimated_annual_debt_payment,
+                ],
+                dim=1,
+            )
+            numeric = torch.cat([numeric, engineered], 1)
+
+        if self.apply_imputation:
+            numeric = torch.where(
+                torch.isnan(numeric), self.impute_medians.expand(numeric.size(0), -1), numeric
+            )
+
         if self.use_scaler:
             numeric = (numeric - self.numeric_mean) / self.numeric_std
         blocks = torch.jit.annotate(List[torch.Tensor], [numeric])
@@ -282,6 +379,8 @@ def _extract_preprocessing(pipeline: PipelineModel) -> dict[str, Any]:
     encoders: list[OneHotEncoderModel] = []
     assemblers: list[VectorAssembler] = []
     scaler: StandardScalerModel | None = None
+    sql_transformer: SQLTransformer | None = None
+    imputer: ImputerModel | None = None
     for stage in pipeline.stages[:-1]:
         if isinstance(stage, StringIndexerModel):
             indexers.append(stage)
@@ -291,6 +390,10 @@ def _extract_preprocessing(pipeline: PipelineModel) -> dict[str, Any]:
             scaler = stage
         elif isinstance(stage, VectorAssembler):
             assemblers.append(stage)
+        elif isinstance(stage, SQLTransformer):
+            sql_transformer = stage
+        elif isinstance(stage, ImputerModel):
+            imputer = stage
     final_assembler = next((a for a in assemblers if a.getOutputCol() == "features"), None)
     if final_assembler is None:
         raise ExportError("no VectorAssembler producing 'features' found in the pipeline")
@@ -310,7 +413,30 @@ def _extract_preprocessing(pipeline: PipelineModel) -> dict[str, Any]:
         "scaler": scaler,
         "assembler": final_assembler,
         "numeric_cols": numeric_cols,
+        "sql_transformer": sql_transformer,
+        "imputer": imputer,
     }
+
+
+def _indexer_vocabularies(indexers: list[StringIndexerModel]) -> list[tuple[str, list[str]]]:
+    """Flatten single- or multi-column StringIndexers into (inputCol, labels) pairs."""
+    pairs: list[tuple[str, list[str]]] = []
+    for indexer in indexers:
+        if indexer.getInputCols() is not None:
+            pairs.extend((column, list(labels)) for column, labels in zip(indexer.getInputCols(), indexer.labelsArray))
+        else:
+            pairs.append((indexer.getInputCol(), list(indexer.labels)))
+    return pairs
+
+
+def _encoder_outputs(encoders: list[OneHotEncoderModel]) -> list[str]:
+    outputs: list[str] = []
+    for encoder in encoders:
+        if encoder.getOutputCols() is not None:
+            outputs.extend(encoder.getOutputCols())
+        else:
+            outputs.append(encoder.getOutputCol())
+    return outputs
 
 
 def _build_ohe_tables(
@@ -327,21 +453,32 @@ def _build_ohe_tables(
     """
     attrs = features_metadata.get("ml_attr", {}).get("attrs", {})
     flat = [entry for entries in attrs.values() for entry in entries]
+    vocab_pairs = _indexer_vocabularies(indexers)
+    ohe_outputs = _encoder_outputs(encoders)
+    if len(vocab_pairs) != len(ohe_outputs):
+        raise ExportError(
+            f"mismatched categorical columns: {len(vocab_pairs)} indexers vs {len(ohe_outputs)} one-hot outputs"
+        )
+
     offsets, dims, vocabularies = [], [], []
     blocks = []
-    for indexer, encoder in zip(indexers, encoders):
-        labels = list(indexer.labels)
+    row_offset = 0
+    for (_, labels), ohe_output in zip(vocab_pairs, ohe_outputs):
+        labels = list(labels)
         vocabularies.append(labels)
-        prefix = f"{encoder.getOutputCol()}_"
+        prefix = f"{ohe_output}_"
         entries = sorted(
             (entry for entry in flat if str(entry["name"]).startswith(prefix)), key=lambda entry: entry["idx"]
         )
         slot_of = {str(entry["name"])[len(prefix):]: position for position, entry in enumerate(entries)}
         out_dim = len(entries)
         if out_dim <= 0:
-            raise ExportError(f"no one-hot slots found for {encoder.getOutputCol()!r}")
+            raise ExportError(f"no one-hot slots found for {ohe_output!r}")
         unknown_slots = [position for suffix, position in slot_of.items() if suffix.endswith("unknown")]
-        offsets.append(sum(dims))
+        # The lookup table has one row per possible code (0..k), so offsets must
+        # follow the row layout, not the one-hot width.
+        offsets.append(row_offset)
+        row_offset += len(labels) + 1
         dims.append(out_dim)
         rows = []
         for code in range(len(labels) + 1):  # 0..k-1 known, k = 'keep' invalid code
@@ -368,6 +505,32 @@ def _build_ohe_tables(
 # ---------------------------------------------------------------------------
 
 
+def _validate_team_sql(statement: str) -> float:
+    """Confirm the merged Task-2 SQL matches the formulas re-implemented in torch."""
+    import re
+
+    from .features import ENGINEERED_COLS
+
+    for alias in ENGINEERED_COLS:
+        if f"AS {alias}" not in statement:
+            raise ExportError(f"team SQL is missing engineered feature {alias!r}")
+    for fragment in (
+        "LoanAmount / Income",
+        "POW(1 + InterestRate / 1200.0, -LoanTerm)",
+        "MonthsEmployed / (Age * 12.0)",
+        "DTIRatio * Income",
+        "Income <",
+    ):
+        if fragment not in statement:
+            raise ExportError(
+                f"team SQL changed and is not supported by the Torch export: missing {fragment!r}"
+            )
+    match = re.search(r"Income < ([0-9eE.+\-]+)", statement)
+    if not match:
+        raise ExportError("cannot find the low-income threshold in the team SQL statement")
+    return float(match.group(1))
+
+
 def export_model(cfg: AppConfig, spark) -> dict[str, Any]:
     """Export the saved champion pipeline, run the parity gate and persist model.pt."""
     model_path = cfg.paths.models_dir / "loan_default_pipeline"
@@ -390,6 +553,35 @@ def export_model(cfg: AppConfig, spark) -> dict[str, Any]:
     ohe_matrix, ohe_offsets, ohe_dims, vocabularies = _build_ohe_tables(indexers, encoders, features_metadata)
 
     numeric_cols = preprocessing["numeric_cols"]
+    sql_transformer = preprocessing["sql_transformer"]
+    imputer = preprocessing["imputer"]
+    team_pipeline = sql_transformer is not None
+    team_kwargs: dict[str, Any] = {}
+    if team_pipeline:
+        from .schema import NUMERIC_COLS
+
+        team_threshold = _validate_team_sql(sql_transformer.getStatement())
+        if imputer is None:
+            raise ExportError("team feature pipeline has no Imputer stage")
+        replacements = imputer.surrogateDF.first().asDict()
+        impute_medians = torch.tensor(
+            [float(replacements[column]) for column in imputer.getInputCols()], dtype=torch.float64
+        )
+        column_index = {name: position for position, name in enumerate(NUMERIC_COLS)}
+        numeric_cols = list(NUMERIC_COLS)
+        team_kwargs = {
+            "apply_team_features": True,
+            "team_threshold": team_threshold,
+            "impute_medians": impute_medians,
+            "apply_imputation": True,
+            "col_age": column_index["Age"],
+            "col_income": column_index["Income"],
+            "col_loan": column_index["LoanAmount"],
+            "col_months": column_index["MonthsEmployed"],
+            "col_rate": column_index["InterestRate"],
+            "col_term": column_index["LoanTerm"],
+            "col_dti": column_index["DTIRatio"],
+        }
     if scaler is not None:
         numeric_mean = torch.tensor(scaler.mean.toArray(), dtype=torch.float64)
         numeric_std = torch.tensor(scaler.std.toArray(), dtype=torch.float64)
@@ -436,7 +628,7 @@ def export_model(cfg: AppConfig, spark) -> dict[str, Any]:
 
     # --- reference predictions from Spark on the test split ---
     prepared = preprocessing_model.transform(test_df)
-    idx_cols = [f"{indexer.getInputCol()}_idx" for indexer in indexers]
+    idx_cols = [f"{column}_idx" for column, _ in _indexer_vocabularies(indexers)]
     numeric_df = prepared.select(
         cfg.data.id_col,
         cfg.data.label_col,
@@ -483,6 +675,7 @@ def export_model(cfg: AppConfig, spark) -> dict[str, Any]:
             tree_init=0.0,
             prob_scale=1.0,
             prob_bias=0.0,
+            **team_kwargs,
         )
         with torch.no_grad():
             tree_score = scorer(numeric_values, categorical_codes).numpy()
@@ -535,6 +728,7 @@ def export_model(cfg: AppConfig, spark) -> dict[str, Any]:
             apply_platt=apply_platt,
             platt_scale=platt_scale,
             platt_bias=platt_bias,
+            **team_kwargs,
         )
 
     scripted = jit_script(make_scorer())
@@ -572,24 +766,27 @@ def export_model(cfg: AppConfig, spark) -> dict[str, Any]:
             if delta > PARITY_TOLERANCE:
                 raise ExportError(f"calibration parity failed on {device}: max |delta| = {delta:.3e}")
 
-    # Explicit preprocessing parity for diagnostics.
-    with torch.no_grad():
-        blocks = [numeric_values]
-        for index in range(len(ohe_dims)):
-            row = categorical_codes[:, index] + ohe_offsets[index]
-            blocks.append(ohe_matrix.index_select(0, row).narrow(1, 0, ohe_dims[index]))
-        torch_features = torch.cat(blocks, 1).numpy()
-    if use_scaler:
-        torch_features[:, : numeric_mean.numel()] = (
-            torch_features[:, : numeric_mean.numel()] - numeric_mean.numpy()
-        ) / numeric_std.numpy()
-    absolute_delta = float(np.max(np.abs(torch_features - spark_features)))
-    scale = np.maximum(np.abs(spark_features), 1.0)
-    feature_delta = float(np.max(np.abs(torch_features - spark_features) / scale))
-    parity["max_feature_delta_abs"] = absolute_delta
-    parity["max_feature_delta_rel"] = feature_delta
-    if feature_delta > 1e-5:
-        raise ExportError(f"preprocessing parity failed: max relative |delta| = {feature_delta:.3e}")
+    if team_pipeline:
+        parity["feature_parity"] = "skipped: features are built inside the exported module; probability parity is the gate"
+    else:
+        # Explicit preprocessing parity for diagnostics.
+        with torch.no_grad():
+            blocks = [numeric_values]
+            for index in range(len(ohe_dims)):
+                row = categorical_codes[:, index] + ohe_offsets[index]
+                blocks.append(ohe_matrix.index_select(0, row).narrow(1, 0, ohe_dims[index]))
+            torch_features = torch.cat(blocks, 1).numpy()
+        if use_scaler:
+            torch_features[:, : numeric_mean.numel()] = (
+                torch_features[:, : numeric_mean.numel()] - numeric_mean.numpy()
+            ) / numeric_std.numpy()
+        absolute_delta = float(np.max(np.abs(torch_features - spark_features)))
+        scale = np.maximum(np.abs(spark_features), 1.0)
+        feature_delta = float(np.max(np.abs(torch_features - spark_features) / scale))
+        parity["max_feature_delta_abs"] = absolute_delta
+        parity["max_feature_delta_rel"] = feature_delta
+        if feature_delta > 1e-5:
+            raise ExportError(f"preprocessing parity failed: max relative |delta| = {feature_delta:.3e}")
 
     model_file = cfg.paths.models_dir / "model.pt"
     (calibrated_scripted if calibrated_scripted is not None else scripted).save(str(model_file))
@@ -606,12 +803,17 @@ def export_model(cfg: AppConfig, spark) -> dict[str, Any]:
         )
     vocabulary = {
         "numeric_cols": numeric_cols,
-        "categorical_cols": [indexer.getInputCol() for indexer in indexers],
-        "vocabularies": {indexer.getInputCol(): labels for indexer, labels in zip(indexers, vocabularies)},
+        "categorical_cols": [column for column, _ in _indexer_vocabularies(indexers)],
+        "vocabularies": {
+            column: labels
+            for (column, _), labels in zip(_indexer_vocabularies(indexers), vocabularies)
+        },
         "unknown_code": "len(vocabulary) for every categorical column",
         "label_col": cfg.data.label_col,
         "id_col": cfg.data.id_col,
         "classifier": type(classifier).__name__,
+        "feature_source": "team_pipeline" if team_pipeline else "raw_preprocessing",
+        "low_income_threshold": team_kwargs.get("team_threshold"),
         "threshold_raw": threshold_raw,
         "threshold_calibrated": threshold_calibrated,
         "platt": platt,
