@@ -745,6 +745,8 @@ def export_model(cfg: AppConfig, spark) -> dict[str, Any]:
         parity["devices"][device] = {"max_abs_delta": max_delta}
         if max_delta > PARITY_TOLERANCE:
             raise ExportError(f"parity gate failed on {device}: max |delta| = {max_delta:.3e} > {PARITY_TOLERANCE}")
+    # ScriptModule.to() mutates in place: restore CPU so the saved artifact is portable.
+    scripted.to("cpu")
 
     # --- optional Platt calibration (fitted on validation) ---
     platt: dict[str, float] | None = None
@@ -765,6 +767,7 @@ def export_model(cfg: AppConfig, spark) -> dict[str, Any]:
             parity["platt"]["devices"][device] = {"max_abs_delta": delta}
             if delta > PARITY_TOLERANCE:
                 raise ExportError(f"calibration parity failed on {device}: max |delta| = {delta:.3e}")
+        calibrated_scripted.to("cpu")
 
     if team_pipeline:
         parity["feature_parity"] = "skipped: features are built inside the exported module; probability parity is the gate"
