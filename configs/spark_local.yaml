@@ -1,0 +1,4 @@
+# Local Spark settings (Windows development machine: 2 cores / 4 threads).
+master: "local[2]"
+driver_memory: "4g"
+shuffle_partitions: 8
