@@ -92,3 +92,30 @@ def test_summary_is_json_friendly(valid_loan_df):
 def test_invalid_column_kind_rejected():
     with pytest.raises(ValueError, match="unknown column kind"):
         ColumnSpec("bad", "not_a_kind")
+
+
+def test_blank_id_detected(valid_loan_df):
+    df = valid_loan_df.copy()
+    df.loc[0, "LoanID"] = "   "
+    report = validate_contract(df, LOAN_CONTRACT)
+    assert not report.passed
+    assert ("LoanID", "blank_id") in _rules(report)
+
+
+def test_conflicting_duplicate_ids_are_reported(valid_loan_df):
+    df = valid_loan_df.copy()
+    df.loc[1, "LoanID"] = df.loc[0, "LoanID"]
+    df.loc[1, "LoanAmount"] = df.loc[0, "LoanAmount"] + 10_000
+    report = validate_contract(df, LOAN_CONTRACT)
+    assert not report.passed
+    assert ("LoanID", "duplicate_id") in _rules(report)
+
+
+def test_out_of_vocabulary_loan_term_detected(valid_loan_df):
+    df = valid_loan_df.copy()
+    df.loc[0, "LoanTerm"] = 24
+    df.loc[1, "LoanTerm"] = 30
+    report = validate_contract(df, LOAN_CONTRACT)
+    assert not report.passed
+    assert ("LoanTerm", "unknown_value") in _rules(report)
+

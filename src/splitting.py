@@ -95,13 +95,21 @@ def split_and_save(cfg: AppConfig, spark) -> dict[str, object]:
     """
     source = cfg.paths.processed_dir / "loan_clean.parquet"
     if cfg.input.feature_source == "artifact":
-        from .feature_adapter import load_feature_inputs
+        from .feature_adapter import load_feature_inputs, resolved_feature_metadata
 
-        df = load_feature_inputs(spark, cfg).df
+        inputs = load_feature_inputs(spark, cfg)
+        df = inputs.df
+        feature_metadata = resolved_feature_metadata(inputs)
     else:
         if not source.exists():
             raise FileNotFoundError(f"{source} not found; run the cleaning stage first")
         df = spark.read.parquet(str(source))
+        feature_metadata = {
+            "source": cfg.input.feature_source,
+            "numeric_cols": list(cfg.data.numeric_cols),
+            "categorical_cols": list(cfg.data.categorical_cols),
+            "vector_col": None,
+        }
     result = stratified_split(
         df,
         label_col=cfg.data.label_col,
@@ -109,12 +117,7 @@ def split_and_save(cfg: AppConfig, spark) -> dict[str, object]:
         seed=cfg.seed,
         key_col=cfg.data.id_col,
     )
-    result.summary["features"] = {
-        "source": cfg.input.feature_source,
-        "numeric_cols": list(cfg.data.numeric_cols),
-        "categorical_cols": list(cfg.data.categorical_cols),
-        "vector_col": cfg.input.vector_col if cfg.input.feature_source == "artifact" else None,
-    }
+    result.summary["features"] = feature_metadata
 
     split_dir = cfg.paths.processed_dir / "splits"
     for name, frame in (("train", result.train), ("validation", result.validation), ("test", result.test)):

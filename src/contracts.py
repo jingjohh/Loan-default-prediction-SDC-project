@@ -196,6 +196,9 @@ def validate_contract(df: pd.DataFrame, contract: SchemaContract) -> ValidationR
                 )
 
         if spec.kind == KIND_ID:
+            blank = int((series.notna() & (series.astype("string").str.strip() == "")).sum())
+            if blank:
+                report.add(Violation(spec.name, "blank_id", "error", blank, "blank/whitespace identifiers"))
             duplicated = int(series.dropna().duplicated().sum())
             if duplicated:
                 report.add(Violation(spec.name, "duplicate_id", "error", duplicated, "repeated identifiers"))

@@ -39,18 +39,24 @@ class DataConfig:
 
 @dataclass(frozen=True)
 class InputConfig:
-    feature_source: str  # team_pipeline | raw | artifact
+    # Official modes: team_pipeline (default) and raw. "artifact" is experimental:
+    # it accepts only an explicit feature allowlist, never label/target/vector/weight
+    # columns, and preassembled-vector artifacts fail clearly at export time.
+    feature_source: str  # team_pipeline | raw | artifact (experimental)
     artifact_path: Path
-    vector_col: str | None
+    vector_col: str | None  # set only for experimental preassembled-vector artifacts
 
 
 @dataclass(frozen=True)
 class CleaningConfig:
+    # Missing feature values are fail-fast (no global imputation). The two
+    # missing thresholds remain for backward compatibility/reporting only.
     missing_low_threshold: float
     missing_high_threshold: float
     iqr_k_soft: float
     iqr_k_extreme: float
     zscore_threshold: float
+    # Outliers are reported, never clipped: these winsorize settings are unused.
     winsorize_lower_q: float
     winsorize_upper_q: float
 
@@ -80,6 +86,9 @@ class FeaturesConfig:
 
 @dataclass(frozen=True)
 class ModelingConfig:
+    # Fold-local CV: each fold fits its own low-income threshold, preprocessing
+    # and class weights on Train minus that fold. cv_parallelism stays 1 unless
+    # a bounded benchmark justifies more.
     cv_folds: int
     cv_parallelism: int
     positive_weight_multipliers: tuple[float, ...]

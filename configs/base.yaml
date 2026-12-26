@@ -33,16 +33,19 @@ data:
     - DTIRatio
 
 input:
-  feature_source: team_pipeline  # team_pipeline | raw | artifact (external Parquet)
+  feature_source: team_pipeline  # team_pipeline (default) | raw | artifact (experimental)
   artifact_path: data/processed/task2_features.parquet
-  vector_col: null               # set when the artifact ships a pre-assembled VectorUDT
+  vector_col: null               # experimental: preassembled-vector artifact (export unsupported)
 
 cleaning:
-  missing_low_threshold: 0.05    # below: plain imputation
-  missing_high_threshold: 0.40   # above: fail, never silently impute
+  # Feature missingness is fail-fast (MissingDataError); no global imputation.
+  # Pipeline-generated nulls are imputed per fold inside the Spark pipeline.
+  missing_low_threshold: 0.05    # legacy/reporting only (not used for imputation)
+  missing_high_threshold: 0.40   # legacy/reporting only (not used for imputation)
   iqr_k_soft: 1.5
   iqr_k_extreme: 3.0
   zscore_threshold: 5.0
+  # Winsorization is intentionally unused: outliers are reported, never clipped.
   winsorize_lower_q: 0.01
   winsorize_upper_q: 0.99
 
@@ -64,6 +67,7 @@ features:
   low_income_quantile: 0.2
 
 modeling:
+  # Deterministic stratified folds; fold-local thresholds/preprocessing/weights.
   cv_folds: 5
   cv_parallelism: 1
   positive_weight_multipliers: [1.0, 2.0, 4.0]

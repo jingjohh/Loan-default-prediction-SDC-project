@@ -53,26 +53,55 @@ def _safe_divide(numerator: float, denominator: float) -> float:
 # ---------------------------------------------------------------------------
 
 
-def _metrics_at(y_true: np.ndarray, y_prob: np.ndarray, threshold: float, cost_fn: float, cost_fp: float) -> dict[str, float]:
-    predicted = y_prob >= threshold
+def _validate_threshold_inputs(
+    y_true: Iterable[float], y_prob: Iterable[float]
+) -> tuple[np.ndarray, np.ndarray]:
+    yt = np.asarray(y_true, dtype=float)
+    yp = np.asarray(y_prob, dtype=float)
+    if yt.ndim != 1 or yp.ndim != 1:
+        raise ValueError("y_true and y_prob must be one-dimensional")
+    if len(yt) == 0 or len(yt) != len(yp):
+        raise ValueError("y_true and y_prob must be non-empty and have the same length")
+    if not np.isfinite(yp).all():
+        raise ValueError("y_prob contains non-finite values")
+    if not np.isin(yt, (0.0, 1.0)).all():
+        raise ValueError("y_true must be binary (0/1)")
+    return yt.astype(int), yp.astype(float)
+
+
+def _metrics_from_pred(
+    y_true: np.ndarray,
+    predicted: np.ndarray,
+    threshold: float,
+    cost_fn: float,
+    cost_fp: float,
+) -> dict[str, float]:
+    predicted = np.asarray(predicted, dtype=bool)
     tn, fp, fn, tp = confusion_matrix(y_true, predicted, labels=[0, 1]).ravel()
     n = len(y_true)
     precision = _safe_divide(tp, tp + fp)
     recall = _safe_divide(tp, tp + fn)
-    f1 = _safe_divide(2 * precision * recall, precision + recall)
+    # Zero true positives means zero F1 (0 * undef precision is still no overlap),
+    # never NaN; otherwise the harmonic mean in count form avoids 0/0.
+    f1 = float(2 * tp / (2 * tp + fp + fn)) if tp else 0.0
     return {
         "threshold": float(threshold),
         "precision": precision,
         "recall": recall,
         "f1": f1,
         "specificity": _safe_divide(tn, tn + fp),
-        "expected_cost": (fn * cost_fn + fp * cost_fp) / n,
+        "expected_cost": float(fn * cost_fn + fp * cost_fp) / n,
         "predicted_positive_rate": float(predicted.mean()),
         "tp": int(tp),
         "fp": int(fp),
         "fn": int(fn),
         "tn": int(tn),
     }
+
+
+def _metrics_at(y_true: np.ndarray, y_prob: np.ndarray, threshold: float, cost_fn: float, cost_fp: float) -> dict[str, float]:
+    predicted = y_prob >= float(threshold)
+    return _metrics_from_pred(y_true, predicted, threshold, cost_fn, cost_fp)
 
 
 def choose_thresholds(
@@ -82,42 +111,86 @@ def choose_thresholds(
     cost_fn: float = 5.0,
     cost_fp: float = 1.0,
 ) -> dict[str, Any]:
-    """Select the operating threshold (primary: max F1 subject to recall floor)."""
-    y_true = np.asarray(list(y_true), dtype=int)
-    y_prob = np.asarray(list(y_prob), dtype=float)
-    precision, recall, thresholds = precision_recall_curve(y_true, y_prob)
+    """Select operating thresholds.
+
+    Primary policy: max F1 subject to recall >= recall_floor on validation.
+    Alternative cost policy: exhaustive sweep over every unique score
+    (tie-safe, predicting positive iff prob >= threshold) plus the
+    all-negative and all-positive endpoints.
+    """
+    y_true_arr, y_prob_arr = _validate_threshold_inputs(y_true, y_prob)
+    if not 0.0 <= float(recall_floor) <= 1.0:
+        raise ValueError("recall_floor must be in [0, 1]")
+    if float(cost_fn) < 0 or float(cost_fp) < 0:
+        raise ValueError("cost_fn and cost_fp must be non-negative")
+
+    precision, recall, thresholds = precision_recall_curve(y_true_arr, y_prob_arr)
     precision, recall = precision[:-1], recall[:-1]  # align with thresholds
-    f1 = np.divide(2 * precision * recall, precision + recall, out=np.zeros_like(precision), where=(precision + recall) > 0)
-    feasible = recall >= recall_floor
-    primary_idx = int(np.argmax(np.where(feasible, f1, -1.0))) if feasible.any() else int(np.argmax(f1))
-    primary = float(thresholds[primary_idx])
+    if len(thresholds) == 0:
+        primary = 0.5
+        primary_feasible = False
+        primary_fallback = True
+    else:
+        f1 = np.divide(
+            2 * precision * recall,
+            precision + recall,
+            out=np.zeros_like(precision),
+            where=(precision + recall) > 0,
+        )
+        feasible = recall >= recall_floor
+        primary_feasible = bool(feasible.any())
+        if primary_feasible:
+            primary_idx = int(np.argmax(np.where(feasible, f1, -1.0)))
+            primary_fallback = False
+        else:
+            # Documented fallback: unconstrained max F1, explicitly flagged in JSON.
+            primary_idx = int(np.argmax(f1))
+            primary_fallback = True
+        primary = float(thresholds[primary_idx])
 
-    # Cost-optimal threshold: sweep the top-k predictions in probability order.
-    order = np.argsort(-y_prob)
-    sorted_labels = y_true[order]
-    total_pos = float(sorted_labels.sum())
-    cumulative_pos = np.cumsum(sorted_labels)
-    cumulative_neg = np.cumsum(1 - sorted_labels)
-    cost = ((total_pos - cumulative_pos) * cost_fn + cumulative_neg * cost_fp) / len(y_true)
-    best_k = int(np.argmin(cost)) + 1
-    cost_threshold = float(np.sort(y_prob)[-best_k]) if best_k <= len(y_prob) else 0.0
+    # Cost-optimal threshold: sweep unique score groups (never split ties) and
+    # include the all-negative and all-positive endpoints.
+    unique_scores, inverse = np.unique(y_prob_arr, return_inverse=True)
+    group_pos = np.bincount(inverse, weights=y_true_arr, minlength=len(unique_scores))
+    group_neg = np.bincount(inverse, weights=1 - y_true_arr, minlength=len(unique_scores))
+    cumulative_pos = np.cumsum(group_pos[::-1])[::-1]
+    cumulative_neg = np.cumsum(group_neg[::-1])[::-1]
+    n = float(len(y_true_arr))
+    total_pos = float(y_true_arr.sum())
+    total_neg = float(n - total_pos)
+    costs = ((total_pos - cumulative_pos) * cost_fn + cumulative_neg * cost_fp) / n
+    all_negative_threshold = float(np.nextafter(unique_scores[-1], np.inf))
+    all_positive_threshold = float(np.nextafter(unique_scores[0], -np.inf))
+    cost_candidates: list[tuple[float, float, str]] = [
+        (float(costs[index]), float(unique_scores[index]), "interior")
+        for index in range(len(unique_scores))
+    ]
+    cost_candidates.append((float(total_pos * cost_fn / n), all_negative_threshold, "all_negative"))
+    cost_candidates.append((float(total_neg * cost_fp / n), all_positive_threshold, "all_positive"))
+    # Deterministic tie-break: lower cost, then higher threshold (fewer alerts).
+    best_cost, cost_threshold, cost_endpoint = min(cost_candidates, key=lambda item: (item[0], -item[1]))
 
-    fpr, tpr, roc_thresholds = roc_curve(y_true, y_prob)
+    fpr, tpr, roc_thresholds = roc_curve(y_true_arr, y_prob_arr)
     youden_idx = int(np.argmax(tpr - fpr))
     youden_threshold = float(roc_thresholds[youden_idx]) if youden_idx < len(roc_thresholds) else 0.5
 
     candidates = {
-        "primary_f1_recall_floor": _metrics_at(y_true, y_prob, primary, cost_fn, cost_fp),
-        "cost_optimal": _metrics_at(y_true, y_prob, cost_threshold, cost_fn, cost_fp),
-        "youden_j": _metrics_at(y_true, y_prob, youden_threshold, cost_fn, cost_fp),
-        "default_0.5": _metrics_at(y_true, y_prob, 0.5, cost_fn, cost_fp),
+        "primary_f1_recall_floor": _metrics_at(y_true_arr, y_prob_arr, primary, cost_fn, cost_fp),
+        "cost_optimal": _metrics_at(y_true_arr, y_prob_arr, cost_threshold, cost_fn, cost_fp),
+        "youden_j": _metrics_at(y_true_arr, y_prob_arr, youden_threshold, cost_fn, cost_fp),
+        "default_0.5": _metrics_at(y_true_arr, y_prob_arr, 0.5, cost_fn, cost_fp),
     }
     return {
         "primary_threshold": primary,
         "primary_policy": f"max F1 subject to recall >= {recall_floor}",
+        "primary_policy_feasible": primary_feasible,
+        "primary_policy_fallback": primary_fallback,
         "recall_floor": recall_floor,
         "cost_fn": cost_fn,
         "cost_fp": cost_fp,
+        "cost_optimal_threshold": cost_threshold,
+        "cost_optimal_endpoint": cost_endpoint,
+        "cost_optimal_optimized_cost": best_cost,
         "candidates": candidates,
     }
 
@@ -138,29 +211,70 @@ def metric_suite(
     threshold: float,
     cost_fn: float = 5.0,
     cost_fp: float = 1.0,
+    y_pred: Iterable[float] | None = None,
 ) -> dict[str, Any]:
-    """Full classification metric suite at a fixed threshold."""
-    y_true = np.asarray(list(y_true), dtype=int)
-    y_prob = np.asarray(list(y_prob), dtype=float)
-    at = _metrics_at(y_true, y_prob, threshold, cost_fn, cost_fp)
+    """Full classification metric suite at a fixed threshold.
+
+    When y_pred is supplied, classification metrics come from those exact
+    labels (used to prove they match the official policy artifact). Otherwise
+    y_pred is y_prob >= threshold.
+    """
+    yt = np.asarray(y_true, dtype=int)
+    yp = np.asarray(y_prob, dtype=float)
+    if yt.ndim != 1 or yp.ndim != 1 or len(yt) == 0 or len(yt) != len(yp):
+        raise ValueError("y_true and y_prob must be non-empty, one-dimensional and the same length")
+    if not np.isfinite(yp).all():
+        raise ValueError("y_prob contains non-finite values")
+    if y_pred is None:
+        predicted = yp >= float(threshold)
+    else:
+        candidate = np.asarray(y_pred, dtype=int)
+        if candidate.ndim != 1 or len(candidate) != len(yt) or not np.isin(candidate, (0, 1)).all():
+            raise ValueError("y_pred must be binary and the same length as y_true")
+        predicted = candidate.astype(bool)
+    at = _metrics_from_pred(yt, predicted, threshold, cost_fn, cost_fp)
     return {
-        "n": int(len(y_true)),
-        "prevalence": float(y_true.mean()),
+        "n": int(len(yt)),
+        "prevalence": float(yt.mean()),
         "threshold": float(threshold),
-        "accuracy": float(np.mean((y_prob >= threshold) == y_true)),
+        "accuracy": float(np.mean(predicted == yt)),
         "precision": at["precision"],
         "recall": at["recall"],
         "f1": at["f1"],
         "specificity": at["specificity"],
-        "roc_auc": float(roc_auc_score(y_true, y_prob)),
-        "pr_auc": float(average_precision_score(y_true, y_prob)),
-        "brier": float(brier_score_loss(y_true, y_prob)),
-        "log_loss": float(log_loss(y_true, np.clip(y_prob, 1e-12, 1 - 1e-12))),
-        "ks": ks_statistic(y_true, y_prob),
+        "roc_auc": float(roc_auc_score(yt, yp)),
+        "pr_auc": float(average_precision_score(yt, yp)),
+        "brier": float(brier_score_loss(yt, yp)),
+        "log_loss": float(log_loss(yt, np.clip(yp, 1e-12, 1 - 1e-12))),
+        "ks": ks_statistic(yt, yp),
         "expected_cost": at["expected_cost"],
         "predicted_positive_rate": at["predicted_positive_rate"],
         "confusion_matrix": {"tn": at["tn"], "fp": at["fp"], "fn": at["fn"], "tp": at["tp"]},
     }
+
+
+METRIC_DEFINITIONS: dict[str, str] = {
+    "cv_pr_auc": "Spark BinaryClassificationEvaluator areaUnderPR (mean across out-of-fold validation folds)",
+    "cv_pr_auc_spark_areaUnderPR": "Spark BinaryClassificationEvaluator areaUnderPR (mean across out-of-fold validation folds)",
+    "test_pr_auc": "sklearn average_precision_score on sealed test (step-wise precision-recall AP)",
+    "test_pr_auc_sklearn_average_precision": "sklearn average_precision_score on sealed test (step-wise precision-recall AP)",
+    "test_roc_auc": "sklearn roc_auc_score on sealed test",
+    "f1/precision/recall/accuracy": "computed from prediction_official at threshold_raw on sealed test",
+    "brier": "mean squared error of reported probabilities (raw or Platt-calibrated separately)",
+    "expected_cost": "mean(cost_fn * FN + cost_fp * FP) at the operating threshold",
+    "predicted_positive_rate": "share of rows flagged as predicted default (risk flag), not credit approval",
+    "fairness": (
+        "descriptive subgroup disparity metrics; each level reports n (and n_positives) "
+        "with Wilson 95% intervals for recall/precision/selection/default rate; small "
+        "subgroups have wide uncertainty; not a legal or causal fairness determination"
+    ),
+    "permutation_importance": "partial-coordinate drop in PR-AUC on a small sample (permutation_importance_std across repeats); not incremental feature-group proof",
+    "subgroup_uncertainty": "Wilson score 95% binomial intervals; subgroup size n is reported alongside every rate",
+    "bootstrap_ci": (
+        "percentile bootstrap over rows; F1/recall/precision resample the official "
+        "policy predictions so intervals match the prediction artifact"
+    ),
+}
 
 
 def bootstrap_ci(
@@ -169,10 +283,26 @@ def bootstrap_ci(
     threshold: float,
     iters: int = 1000,
     seed: int = 42,
+    y_pred: Iterable[float] | None = None,
 ) -> dict[str, dict[str, float]]:
-    """Bootstrap 95% CIs for the headline metrics."""
+    """Bootstrap 95% CIs for the headline metrics.
+
+    When y_pred is provided, F1/recall/precision resample the official
+    predictions directly so the interval matches the policy artifact.
+    """
     y_true = np.asarray(list(y_true), dtype=int)
     y_prob = np.asarray(list(y_prob), dtype=float)
+    if len(y_true) != len(y_prob) or len(y_true) == 0:
+        raise ValueError("y_true and y_prob must be non-empty and have the same length")
+    if not np.isfinite(y_prob).all():
+        raise ValueError("y_prob contains non-finite values")
+    if y_pred is None:
+        predicted_all = y_prob >= float(threshold)
+    else:
+        candidate = np.asarray(list(y_pred), dtype=int)
+        if len(candidate) != len(y_true) or not np.isin(candidate, (0, 1)).all():
+            raise ValueError("y_pred must be binary and the same length as y_true")
+        predicted_all = candidate.astype(bool)
     rng = np.random.default_rng(seed)
     n = len(y_true)
     records = []
@@ -181,7 +311,7 @@ def bootstrap_ci(
         yt, yp = y_true[idx], y_prob[idx]
         if yt.min() == yt.max():
             continue
-        predicted = yp >= threshold
+        predicted = predicted_all[idx]
         records.append(
             {
                 "pr_auc": average_precision_score(yt, yp),
@@ -237,24 +367,37 @@ def calibration_table(y_true: Iterable[float], y_prob: Iterable[float], bins: in
 
 
 def fit_platt(y_true: Iterable[float], y_prob: Iterable[float]) -> dict[str, float]:
-    """Fit Platt scaling ``p' = sigmoid(a * logit(p) + b)`` on validation data."""
+    """Fit Platt scaling p' = sigmoid(a * logit(p) + b) on validation data."""
     from sklearn.linear_model import LogisticRegression
 
     y_true = np.asarray(list(y_true), dtype=int)
     if len(np.unique(y_true)) < 2:
         raise ValueError("both classes are required to fit a calibrator")
     p = np.clip(np.asarray(list(y_prob), dtype=float), 1e-7, 1 - 1e-7)
+    if not np.isfinite(p).all():
+        raise ValueError("y_prob contains non-finite values")
     logits = np.log(p / (1 - p)).reshape(-1, 1)
     model = LogisticRegression(C=1e10, solver="lbfgs", max_iter=1000)
     model.fit(logits, y_true)
-    return {"a": float(model.coef_[0][0]), "b": float(model.intercept_[0])}
+    a = float(model.coef_[0][0])
+    b = float(model.intercept_[0])
+    if not np.isfinite(a) or not np.isfinite(b) or a <= 0:
+        raise ValueError(
+            f"Platt calibration must be finite and monotonic (a > 0); got a={a!r}, b={b!r}"
+        )
+    return {"a": a, "b": b}
 
 
 def apply_platt(y_prob: Iterable[float], a: float, b: float) -> np.ndarray:
     """Apply Platt scaling to probabilities."""
-    p = np.clip(np.asarray(list(y_prob), dtype=float), 1e-7, 1 - 1e-7)
+    p_raw = np.asarray(y_prob, dtype=float)
+    if not np.isfinite(p_raw).all():
+        raise ValueError("y_prob contains non-finite values")
+    if not np.isfinite(float(a)) or not np.isfinite(float(b)):
+        raise ValueError("Platt parameters must be finite")
+    p = np.clip(p_raw, 1e-7, 1 - 1e-7)
     logits = np.log(p / (1 - p))
-    return 1.0 / (1.0 + np.exp(-(a * logits + b)))
+    return 1.0 / (1.0 + np.exp(-(float(a) * logits + float(b))))
 
 
 def lift_table(y_true: Iterable[float], y_prob: Iterable[float], bins: int = 10) -> pd.DataFrame:
@@ -289,15 +432,28 @@ def segment_metrics(
         fn = int(((y_true == 1) & ~y_pred).sum())
         fp = int(((y_true == 0) & y_pred).sum())
         tn = int(((y_true == 0) & ~y_pred).sum())
+        recall_low, recall_high = wilson_ci(tp, tp + fn)
+        precision_low, precision_high = wilson_ci(tp, tp + fp)
+        selection_low, selection_high = wilson_ci(tp + fp, len(group))
+        default_low, default_high = wilson_ci(tp + fn, len(group))
         records.append(
             {
                 "segment": segment_col,
                 "level": str(level),
                 "n": len(group),
+                "n_positives": tp + fn,
                 "default_rate": float(y_true.mean()),
+                "default_rate_ci_low": default_low,
+                "default_rate_ci_high": default_high,
                 "predicted_positive_rate": float(y_pred.mean()),
+                "predicted_positive_ci_low": selection_low,
+                "predicted_positive_ci_high": selection_high,
                 "precision": _safe_divide(tp, tp + fp),
+                "precision_ci_low": precision_low,
+                "precision_ci_high": precision_high,
                 "recall_tpr": _safe_divide(tp, tp + fn),
+                "recall_ci_low": recall_low,
+                "recall_ci_high": recall_high,
                 "fpr": _safe_divide(fp, fp + tn),
                 "mean_probability": float(group[prob_col].mean()),
             }
