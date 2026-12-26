@@ -427,3 +427,92 @@ def test_feature_ablation_uses_fold_local_cv_and_never_test(
     # The original-only variant does not embed team engineered threshold metadata.
     assert results.loc[results["variant"] == "original_only", "low_income_threshold"].isna().all()
     assert results.loc[results["variant"] == "original_plus_5_engineered", "low_income_threshold"].notna().all()
+
+
+def test_run_modeling_loads_written_manifest_and_keeps_policy_consistent(
+    spark, tmp_path, cfg, monkeypatch
+):
+    tmp_cfg = replace(
+        _tmp_cfg(cfg, tmp_path),
+        input=replace(cfg.input, feature_source="raw", vector_col=None),
+    )
+    ensure_output_dirs(tmp_cfg)
+    dummy = spark.range(8)
+    split_frames = {"train": dummy, "validation": dummy, "test": dummy}
+    inputs = training.FeatureInputs(
+        df=dummy,
+        id_col=tmp_cfg.data.id_col,
+        label_col=tmp_cfg.data.label_col,
+        numeric_cols=("Age",),
+        categorical_cols=(),
+        source="raw",
+    )
+    fingerprint = cv_fingerprint(tmp_cfg)["fingerprint"]
+
+    class _DummyClassifier:
+        pass
+
+    class _DummyPipeline:
+        stages = [_DummyClassifier()]
+
+    monkeypatch.setattr(training, "load_splits", lambda cfg, spark: split_frames)
+    monkeypatch.setattr(training, "_feature_inputs_for_modeling", lambda *args, **kwargs: inputs)
+    monkeypatch.setattr(
+        training,
+        "run_model_comparison",
+        lambda *args, **kwargs: {
+            "model": "lr",
+            "display_name": "Logistic Regression",
+            "cv_pr_auc": 0.25,
+            "params": {"regParam": 0.0},
+            "cv_fingerprint": fingerprint,
+        },
+    )
+    monkeypatch.setattr(
+        training,
+        "select_weight_multiplier",
+        lambda *args, **kwargs: {
+            "model": _DummyPipeline(),
+            "multiplier": 1.0,
+            "weights": {"counts": {"0.0": 4, "1.0": 4}},
+            "val_pr_auc": 0.3,
+        },
+    )
+    monkeypatch.setattr(
+        training,
+        "tune_threshold",
+        lambda *args, **kwargs: (
+            {
+                "primary_threshold": 0.5,
+                "primary_policy": "test-policy",
+                "recall_floor": 0.6,
+                "cost_fn": 5.0,
+                "cost_fp": 1.0,
+                "primary_policy_feasible": True,
+            },
+            None,
+            {"a": 1.0, "b": 0.0},
+            {"mismatches": 0},
+        ),
+    )
+    monkeypatch.setattr(training, "save_selected_model", lambda *args, **kwargs: {"path": "dummy"})
+    monkeypatch.setattr(
+        training,
+        "evaluate_holdout",
+        lambda *args, **kwargs: {
+            "metrics": {"pr_auc": 0.2, "roc_auc": 0.7, "f1": 0.4, "recall": 0.6, "precision": 0.3},
+            "assumptions": {"metric_suite": {}},
+        },
+    )
+
+    summary = training.run_modeling(tmp_cfg, spark, log=lambda *a, **k: None)
+    manifest = json.loads(
+        (tmp_cfg.paths.models_dir / "artifact_manifest.json").read_text(encoding="utf-8")
+    )
+    policy = json.loads((tmp_cfg.paths.models_dir / "policy.json").read_text(encoding="utf-8"))
+    assert manifest["artifact_fingerprint"]
+    assert manifest["artifact_fingerprint"] == policy["artifact_fingerprint"]
+    assert manifest["artifact_fingerprint"] == summary["artifact_fingerprint"]
+    assert manifest["policy_sha256"] == training.policy_body_sha256(policy)
+    assert summary["policy_version"] == decision_policy.POLICY_VERSION
+    assert summary["train_validation_refit"] is False

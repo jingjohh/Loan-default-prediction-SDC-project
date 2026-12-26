@@ -46,6 +46,7 @@ from .artifact_bundle import (
     config_sha256,
     cv_fingerprint,
     git_commit,
+    load_manifest,
     policy_body_sha256,
     runtime_versions,
     sha256_json,
@@ -1119,7 +1120,8 @@ def run_modeling(cfg: AppConfig, spark, reuse_cv: bool = False, log=print) -> di
             "unsupported_modes": ["torch_tree_export", "artifact_vector_export"],
             "parity": None,
         }
-        manifest = write_manifest(cfg.paths.models_dir / MANIFEST_FILE, manifest)
+        manifest_path = write_manifest(cfg.paths.models_dir / MANIFEST_FILE, manifest)
+        manifest = load_manifest(manifest_path)
         artifact_fingerprint = manifest["artifact_fingerprint"]
         policy = {
             **policy,
