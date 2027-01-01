@@ -74,3 +74,30 @@ git push -u origin HEAD
 Đặt commit theo mẫu `<type>: <mô tả ngắn>`. Chọn `feat`, `fix`, `docs`, `perf`, `test`, `refactor` hoặc `chore`.
 
 **Mở Pull Request vào `main`** và ghi cách kiểm thử. Nếu cần sửa, commit và push tiếp trên cùng branch để được duyệt lại. Khi có ít nhất một thành viên khác approve và mọi trao đổi đã được giải quyết, chọn **Squash and merge** rồi xóa branch trên GitHub.
+
+## 5. Pipeline và artifacts (Scope 3 & 4)
+
+Chạy thứ tự từ thư mục gốc (với `JAVA_HOME` trỏ tới JDK 17 và `.venv` đã kích hoạt):
+
+```powershell
+python -m src.run_pipeline clean
+python -m src.run_pipeline split
+python -m src.run_pipeline eda
+python -m src.run_pipeline model
+python -m src.run_pipeline export
+python -m src.run_pipeline ablate   # optional: feature ablation (Train CV only)
+```
+
+- **Modeling**: CV dùng fold phân tầng cố định (deterministic stratified folds); ngưỡng low-income, class weight và preprocessing được fit riêng trong từng fold. Model A được đóng băng trên outer Train (không refit Train+Validation). Ngưỡng và Platt calibration chỉ fit trên Validation predictions của Model A.
+- **Official prediction**: `outputs/predictions/test_predictions.parquet` chứa `probability_raw`, `probability_calibrated`, `threshold_raw`, `prediction_official`, `prediction_spark_default`, `policy_version`, `decision_threshold_space`, `artifact_fingerprint`. Quyết định chính thức luôn là `probability_raw >= threshold_raw` (xem `src/decision_policy.py`); `predicted-positive` nghĩa là dự báo default (cờ rủi ro), không phải phê duyệt tín dụng.
+- **Artifacts**:
+  - `models/loan_default_pipeline/`: Spark `PipelineModel` - artifact chính thức (mặc định).
+  - `models/policy.json`: policy dùng chung (threshold raw/calibrated, Platt, decision rule).
+  - `models/artifact_manifest.json`: manifest phiên bản hóa (schema 2.0, fingerprint, runtime versions, parity).
+  - `models/model_vocabulary.json`: schema v2 cho raw-input adapter (vocabularies, unknown code = `len(vocabulary)`, normalization, imputer medians).
+  - `models/model.pt` / `models/model_calibrated.pt`: TorchScript **tùy chọn** (chỉ hỗ trợ champion Logistic Regression; tree/ensemble và preassembled-vector artifact bị từ chối rõ ràng bằng `ExportError`).
+- **Metrics**: CV PR-AUC là Spark `areaUnderPR` (`cv_pr_auc_spark_areaUnderPR`); Test PR-AUC là sklearn `average_precision_score` (`test_pr_auc_sklearn_average_precision`). `modeling_summary.json` / `test_metrics.json` ghi rõ `metric_definitions` và `assumptions` (recall floor 0.6, cost 5:1, permutation importance chỉ là partial-coordinate drop).
+- **EDA**: `feature_shortlist.json` chỉ mang tính mô tả (`status: descriptive_only`, `used_for_training_selection: false`); training không đọc shortlist này.
+- **Missing values**: cleaning fail-fast (`MissingDataError`) nếu feature bị thiếu; imputation chỉ diễn ra trong pipeline và được fit theo từng fold.
+- **CV cache**: `--reuse-cv` chỉ dùng cho development và chỉ được chấp nhận khi fingerprint (config, data, splits, model zoo, code, runtime) khớp; run chính thức không dùng cờ này.
+- **Tests**: `pytest -q` (cần JDK 17; trên Windows `conftest.py` tự tìm JDK trong `~/.jdks`).

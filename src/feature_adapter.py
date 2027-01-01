@@ -85,12 +85,52 @@ def validate_feature_inputs(inputs: FeatureInputs) -> dict[str, object]:
     return stats
 
 
+_DENIED_ARTIFACT_TOKENS = (
+    "prediction",
+    "probability",
+    "probab",
+    "rawprediction",
+    "class_weight",
+    "threshold",
+    "policy_version",
+    "model_version",
+    "artifact_fingerprint",
+)
+_DENIED_ARTIFACT_NAMES = frozenset({"default", "target", "label", "weight", "weights", "actual", "outcome"})
+
+
+def _is_denied_artifact_column(name: str) -> bool:
+    lowered = name.strip().lower()
+    if lowered in _DENIED_ARTIFACT_NAMES:
+        return True
+    if lowered.startswith("weight") or lowered.endswith("_weight"):
+        return True
+    return any(token in lowered for token in _DENIED_ARTIFACT_TOKENS)
+
+
+def resolved_feature_metadata(inputs: FeatureInputs) -> dict[str, object]:
+    """Resolved feature list persisted in split_summary.json for reproducibility."""
+    payload: dict[str, object] = {
+        "source": inputs.source,
+        "numeric_cols": list(inputs.numeric_cols),
+        "categorical_cols": list(inputs.categorical_cols),
+        "vector_col": inputs.vector_col,
+    }
+    artifact = inputs.metadata.get("artifact")
+    if isinstance(artifact, dict):
+        payload["artifact"] = dict(artifact)
+    return payload
+
+
 def load_feature_inputs(spark, cfg: AppConfig, df: DataFrame | None = None) -> FeatureInputs:
     """Resolve the feature columns for the configured source and validate them."""
     id_col, label_col = cfg.data.id_col, cfg.data.label_col
     source = cfg.input.feature_source
+    artifact_meta: dict[str, object] | None = None
 
     if source == "artifact":
+        from .artifact_bundle import file_sha256
+
         path = cfg.input.artifact_path
         if not path.exists():
             raise FileNotFoundError(
@@ -104,11 +144,23 @@ def load_feature_inputs(spark, cfg: AppConfig, df: DataFrame | None = None) -> F
             name = field_spec.name
             if name in excluded or name in numeric or name in categorical:
                 continue
+            if _is_denied_artifact_column(name):
+                raise FeatureError(
+                    f"artifact column {name!r} looks like a label/target proxy, prediction, "
+                    "weight or threshold column and cannot be used as a model feature"
+                )
             if isinstance(field_spec.dataType, NumericType):
                 numeric.append(name)
             elif isinstance(field_spec.dataType, StringType):
                 categorical.append(name)
         vector_col = cfg.input.vector_col
+        artifact_meta = {
+            "path": str(path),
+            "sha256": file_sha256(path),
+            "numeric_cols": list(numeric),
+            "categorical_cols": list(categorical),
+            "vector_col": vector_col,
+        }
     else:
         if df is None:
             path = cfg.paths.processed_dir / "loan_clean.parquet"
@@ -131,6 +183,8 @@ def load_feature_inputs(spark, cfg: AppConfig, df: DataFrame | None = None) -> F
         source=source,
         vector_col=vector_col,
     )
+    if artifact_meta is not None:
+        inputs.metadata["artifact"] = artifact_meta
     inputs.metadata["validation"] = validate_feature_inputs(inputs)
     return inputs
 
