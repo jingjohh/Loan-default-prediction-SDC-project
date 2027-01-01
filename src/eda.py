@@ -710,9 +710,14 @@ def build_feature_shortlist(
     table["rank"] = np.arange(1, len(table) + 1)
     table["selected"] = table["rank"] <= min(top_k, len(table))
     return {
-        "status": "frozen",
-        "frozen_at": datetime.now(timezone.utc).isoformat(),
-        "review": "pending teammate sign-off in the PR",
+        "status": "descriptive_only",
+        "used_for_training_selection": False,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "note": (
+            "Computed on the full cleaned dataset for EDA description only. Training "
+            "uses the configured schema/merged Task-2 pipeline columns and never reads "
+            "this shortlist, so full-data screening cannot leak into model selection."
+        ),
         "method": "mean percentile rank of |point-biserial|/Cramér's V, mutual information and RF importance",
         "selected_features": table.loc[table["selected"], "feature"].tolist(),
         "ranking": _records_jsonable(table),
@@ -813,17 +818,22 @@ def build_insights(
     )
     lines.append("- The identifier is excluded from the feature set regardless.")
     lines.append("")
-    lines.append("## 7. Frozen feature shortlist")
+    lines.append("## 7. Feature shortlist (descriptive only)")
     lines.append("")
-    lines.append(f"- Selected ({len(shortlist['selected_features'])}): " + ", ".join(
+    lines.append(f"- Top-ranked ({len(shortlist['selected_features'])}): " + ", ".join(
         f"`{f}`" for f in shortlist["selected_features"]
     ) + ".")
     lines.append("- Method: " + shortlist["method"] + ".")
-    lines.append("- Status: **frozen**, pending teammate sign-off in the PR (`feature_shortlist.json`).")
+    lines.append(
+        "- Status: **descriptive only** (`status: descriptive_only`, "
+        "`used_for_training_selection: false`). These statistics are computed on the full "
+        "cleaned dataset for exploration; the modeling stage uses the configured schema and "
+        "merged Task-2 pipeline features and never reads `feature_shortlist.json`."
+    )
     lines.append("")
     lines.append("## 8. Open review notes")
     lines.append("")
-    lines.append("- Confirm the shortlist with the teammate who owns Task 2 before the modeling stage.")
+    lines.append("- Treat full-data associations/MI/RF importance as descriptive, not causal or selection rules.")
     lines.append("- Re-run this EDA on Task-2 artifacts when they are published (same entry point, no code changes).")
     lines.append("")
     return "\n".join(lines)
@@ -912,5 +922,7 @@ def run_eda(cfg: AppConfig) -> dict[str, Any]:
         "tables": sorted(str(p) for p in tables_dir.glob("*")),
         "insights": str(insights_path),
         "shortlist": shortlist["selected_features"],
+        "eda_shortlist_used": False,
+        "shortlist_status": shortlist["status"],
         "default_rate": default_rate,
     }

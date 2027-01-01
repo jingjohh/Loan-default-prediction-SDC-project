@@ -3,12 +3,18 @@
 Stages (each one logged, never silent):
 
     load -> validate(raw) -> normalize -> sanitize -> deduplicate
-         -> drop invalid target -> guarded imputation -> outlier report
+         -> drop invalid target -> fail-fast missingness check -> outlier report
          -> validate(clean) -> Parquet + manifest
 
-The guards are deliberately conservative: a column with more than
-``missing_high_threshold`` missing values fails the run instead of being
-filled with synthetic values.
+Feature missingness is fail-fast (no global learned imputation before the
+train/validation/test split). Numeric imputation for pipeline-generated nulls
+and inference nulls is fitted per fold inside the Spark pipeline (Imputer
+stage). The ``missing_low_threshold``/``missing_high_threshold`` settings
+remain in the config for compatibility and reporting only.
+
+``winsorize_lower_q``/``winsorize_upper_q`` are intentionally unused:
+outliers are detected and reported (IQR/z-score counts) but never clipped or
+removed, so the cleaned dataset matches the raw input contract.
 """
 
 from __future__ import annotations
@@ -67,6 +73,21 @@ def canonical_vocabulary(values: frozenset[str] | None) -> dict[str, str]:
     if not values:
         return {}
     return {clean_text(value).casefold(): value for value in values}
+
+
+def normalization_rules(contract: SchemaContract = LOAN_CONTRACT) -> dict[str, Any]:
+    """Serializable text canonicalization rules shared with the raw-input adapters."""
+    return {
+        "text": {
+            "apostrophe_map": dict(_APOSTROPHE_MAP),
+            "whitespace": "trim and collapse repeated whitespace",
+        },
+        "canonical_vocabularies": {
+            spec.name: canonical_vocabulary(spec.allowed_values)
+            for spec in contract.columns
+            if spec.kind == KIND_CATEGORICAL
+        },
+    }
 
 
 def normalize(df: pd.DataFrame, contract: SchemaContract = LOAN_CONTRACT) -> pd.DataFrame:
@@ -160,62 +181,33 @@ def handle_missing(
     label_col: str,
     contract: SchemaContract = LOAN_CONTRACT,
 ) -> tuple[pd.DataFrame, list[dict[str, Any]], int]:
-    """Drop rows without a valid target, then impute features with guards.
+    """Drop rows without a valid target, then fail fast on feature missingness.
 
-    Policy per feature column (fraction of missing values):
-      * 0                      -> nothing to do
-      * (0, low)               -> median / mode
-      * [low, high]            -> median / mode + ``<col>__missing`` indicator
-      * > high                 -> MissingDataError (never silently imputed)
+    Full-data imputation before the split would leak statistics across folds,
+    so cleaning never learns medians/modes. Pipeline-generated nulls (guarded
+    divisions, streaming nulls) are handled by the fold-local Spark Imputer.
     """
     out = df.copy()
     target_missing = int(out[label_col].isna().sum())
     out = out[out[label_col].notna()].reset_index(drop=True)
     out[label_col] = out[label_col].astype("int64")
 
-    spec_map = contract.spec_map
-    records: list[dict[str, Any]] = []
+    missing_by_column: dict[str, int] = {}
     for column in out.columns:
         if column in (id_col, label_col):
             continue
-        missing = out[column].isna()
-        fraction = float(missing.mean())
-        if fraction == 0.0:
-            continue
-        if fraction > cleaning.missing_high_threshold:
-            raise MissingDataError(
-                f"column {column!r} has {fraction:.1%} missing values "
-                f"(> {cleaning.missing_high_threshold:.0%}); refusing to impute"
-            )
-        spec = spec_map.get(column)
-        is_numeric = spec.kind in (KIND_NUMERIC, KIND_LABEL) if spec else pd.api.types.is_numeric_dtype(out[column])
-        if is_numeric:
-            fill_value = out[column].median()
-            strategy = "median"
-        else:
-            modes = out[column].mode(dropna=True)
-            if modes.empty:
-                raise MissingDataError(f"column {column!r} has no observed value to impute from")
-            fill_value = modes.iloc[0]
-            strategy = "mode"
-        if pd.isna(fill_value):
-            raise MissingDataError(f"cannot impute column {column!r}: no usable statistic")
-
-        out[column] = out[column].fillna(fill_value)
-        indicator_added = fraction >= cleaning.missing_low_threshold
-        if indicator_added:
-            out[f"{column}__missing"] = missing.astype("int8")
-        records.append(
-            {
-                "column": column,
-                "missing_count": int(missing.sum()),
-                "missing_fraction": round(fraction, 6),
-                "strategy": strategy,
-                "fill_value": float(fill_value) if isinstance(fill_value, (int, float, np.number)) else str(fill_value),
-                "indicator_added": indicator_added,
-            }
+        missing_count = int(out[column].isna().sum())
+        if missing_count:
+            missing_by_column[column] = missing_count
+    if missing_by_column:
+        total_missing = sum(missing_by_column.values())
+        fraction = total_missing / max(len(out), 1)
+        raise MissingDataError(
+            f"feature columns contain {total_missing} missing value(s) ({fraction:.1%}) in "
+            f"{sorted(missing_by_column)}; cleaning is fail-fast and never imputes globally "
+            "(pipeline imputation is fitted per fold)"
         )
-    return out, records, target_missing
+    return out, [], target_missing
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +308,8 @@ def run_cleaning(
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Pure, in-memory cleaning - callable with any frame that has the schema."""
     rows_in = len(df)
+    if rows_in == 0:
+        raise CleaningError("cannot clean an empty dataset: no rows to validate")
     raw_contract = validate_contract(df, contract)
 
     normalized = normalize(df, contract)
@@ -343,7 +337,9 @@ def run_cleaning(
         "deduplication": dedup_stats,
         "target_rows_dropped": target_rows_dropped,
         "imputation": imputation,
+        "missing_value_policy": "fail_fast_no_global_imputation",
         "outliers": outliers,
+        "outlier_policy": "detect_and_report_only_no_winsorization",
     }
     return final, report
 

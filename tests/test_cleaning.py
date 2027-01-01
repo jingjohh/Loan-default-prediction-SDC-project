@@ -12,6 +12,7 @@ import pytest
 
 from src.config import load_config
 from src.cleaning import (
+    CleaningError,
     MissingDataError,
     canonical_vocabulary,
     clean,
@@ -29,6 +30,21 @@ from src.cleaning import (
 @pytest.fixture
 def cfg():
     return load_config()
+
+
+@pytest.fixture
+def dirty_complete_loan_df(valid_loan_df):
+    """Dirty frame with no null/out-of-domain feature values (fail-fast safe)."""
+    df = valid_loan_df.copy()
+    df.loc[0, "Education"] = "  phd "
+    df.loc[1, "HasMortgage"] = "yes"
+    df["Age"] = df["Age"].astype(object)
+    df.loc[2, "Age"] = "42"
+    df.loc[31, "Default"] = np.nan
+    df.loc[32, "Income"] = 99_000_000
+    df = pd.concat([df, df.iloc[[7]]], ignore_index=True)
+    df = pd.concat([df, df.iloc[[8]].assign(LoanAmount=999_999)], ignore_index=True)
+    return df
 
 
 def test_clean_text_normalizes_whitespace_and_apostrophes():
@@ -70,18 +86,19 @@ def test_deduplicate_removes_exact_and_id_duplicates(dirty_loan_df):
     assert 999_999 not in set(out["LoanAmount"])
 
 
-def test_run_cleaning_end_to_end(dirty_loan_df, cfg):
-    cleaned, report = run_cleaning(dirty_loan_df, cfg)
+def test_run_cleaning_end_to_end(dirty_complete_loan_df, cfg):
+    cleaned, report = run_cleaning(dirty_complete_loan_df, cfg)
 
     assert len(cleaned) == 199
     assert cleaned["LoanID"].is_unique
     assert cleaned[cfg.data.label_col].isin([0, 1]).all()
     assert not cleaned.isna().any().any()
 
-    imputation = {record["column"]: record for record in report["imputation"]}
-    assert imputation["Income"]["indicator_added"] is False  # < 5% missing
-    assert imputation["DTIRatio"]["indicator_added"] is True  # ~12.5% missing
-    assert "DTIRatio__missing" in cleaned.columns
+    # Fail-fast missingness contract: no global imputation records or indicators.
+    assert report["imputation"] == []
+    assert report["missing_value_policy"] == "fail_fast_no_global_imputation"
+    assert report["outlier_policy"] == "detect_and_report_only_no_winsorization"
+    assert not any(column.endswith("__missing") for column in cleaned.columns)
 
     assert report["target_rows_dropped"] == 1
     assert report["raw_contract"]["passed"] is False  # dirt was detected
@@ -90,16 +107,35 @@ def test_run_cleaning_end_to_end(dirty_loan_df, cfg):
     assert report["deduplication"]["exact_rows_removed"] == 1
 
 
-def test_missing_above_high_threshold_raises(dirty_loan_df, cfg):
-    df = dirty_loan_df.copy()
-    df["EmploymentType"] = np.nan
-    with pytest.raises(MissingDataError, match="refusing to impute"):
+def test_any_missing_feature_raises_missing_data_error(dirty_loan_df, cfg):
+    # dirty_loan_df has missing Income and DTIRatio values.
+    with pytest.raises(MissingDataError, match="fail-fast and never imputes globally"):
+        run_cleaning(dirty_loan_df, cfg)
+
+
+def test_single_missing_feature_value_raises(valid_loan_df, cfg):
+    df = valid_loan_df.copy()
+    df.loc[5, "Income"] = np.nan
+    with pytest.raises(MissingDataError, match="Income"):
         run_cleaning(df, cfg)
 
 
-def test_run_cleaning_is_deterministic(dirty_loan_df, cfg):
-    first, report_first = run_cleaning(dirty_loan_df, cfg)
-    second, report_second = run_cleaning(dirty_loan_df, cfg)
+def test_missing_after_sanitize_raises(valid_loan_df, cfg):
+    df = valid_loan_df.copy()
+    df.loc[3, "CreditScore"] = -5
+    with pytest.raises(MissingDataError, match="CreditScore"):
+        run_cleaning(df, cfg)
+
+
+def test_empty_dataframe_raises_cleaning_error(cfg):
+    empty = pd.DataFrame(columns=["LoanID"])
+    with pytest.raises(CleaningError, match="empty dataset"):
+        run_cleaning(empty, cfg)
+
+
+def test_run_cleaning_is_deterministic(valid_loan_df, cfg):
+    first, report_first = run_cleaning(valid_loan_df, cfg)
+    second, report_second = run_cleaning(valid_loan_df, cfg)
     assert content_sha256(first) == content_sha256(second)
     assert report_first == report_second
 
@@ -111,9 +147,9 @@ def test_content_hash_changes_with_data(valid_loan_df):
     assert content_sha256(changed) != before
 
 
-def test_clean_writes_parquet_and_manifest(tmp_path, dirty_loan_df, cfg):
+def test_clean_writes_parquet_and_manifest(tmp_path, dirty_complete_loan_df, cfg):
     raw_csv = tmp_path / "raw.csv"
-    dirty_loan_df.to_csv(raw_csv, index=False)
+    dirty_complete_loan_df.to_csv(raw_csv, index=False)
     test_cfg = replace(
         cfg,
         paths=replace(cfg.paths, raw_csv=raw_csv, processed_dir=tmp_path / "processed"),
